@@ -11,12 +11,23 @@ export class DoubleEntryLedger {
   }
 
   createAccount(id, currency = "USD") {
+    if (typeof id !== "string" || !id.trim()) {
+      throw new TypeError("Account id must be a non-empty string");
+    }
     if (this.accounts.has(id)) {
       throw new Error(`Account '${id}' already exists`);
     }
     const account = { id, currency: currency.toUpperCase(), balanceMinor: 0n };
     this.accounts.set(id, account);
     return account;
+  }
+
+  getBalance(id) {
+    const account = this.accounts.get(id);
+    if (!account) {
+      throw new Error(`Unknown account '${id}'`);
+    }
+    return account.balanceMinor;
   }
 
   postEntry({ description = "", currency = "USD", postings }) {
@@ -67,6 +78,22 @@ export class DoubleEntryLedger {
     };
     this.entries.push(entry);
     return entry;
+  }
+
+  reverseEntry(entryId, description = "") {
+    const original = this.entries.find((e) => e.id === entryId);
+    if (!original) {
+      throw new Error(`Journal entry '${entryId}' not found`);
+    }
+    return this.postEntry({
+      description: description || `Reversal of ${entryId}`,
+      currency: original.currency,
+      postings: original.postings.map((p) => ({
+        accountId: p.accountId,
+        side: p.side === "DEBIT" ? "CREDIT" : "DEBIT",
+        amountMinor: BigInt(p.amountMinor),
+      })),
+    });
   }
 
   verifyGlobalInvariant(currency = "USD") {

@@ -54,3 +54,68 @@ test("IdempotencyStore replays identical requests and rejects payload conflicts"
     (err) => err.statusCode === 409
   );
 });
+
+test("DoubleEntryLedger supports append-only entry reversal while preserving zero-sum invariant", () => {
+  const ledger = new DoubleEntryLedger();
+  ledger.createAccount("cash", "EUR");
+  ledger.createAccount("revenue", "EUR");
+
+  const original = ledger.postEntry({
+    description: "Invoice #42",
+    currency: "EUR",
+    postings: [
+      { accountId: "cash", side: "DEBIT", amountMinor: 4500n },
+      { accountId: "revenue", side: "CREDIT", amountMinor: 4500n },
+    ],
+  });
+  assert.equal(ledger.getBalance("cash"), -4500n);
+  assert.equal(ledger.getBalance("revenue"), 4500n);
+
+  ledger.reverseEntry(original.id, "Refund invoice #42");
+  assert.equal(ledger.getBalance("cash"), 0n);
+  assert.equal(ledger.getBalance("revenue"), 0n);
+  assert.equal(ledger.verifyGlobalInvariant("EUR"), true);
+  assert.equal(ledger.entries.length, 2);
+});
+
+test("IdempotencyStore hashes nested/BigInt payloads canonically, enforces 425 lock, and expires TTL", async () => {
+  let now = 1000;
+  const store = new IdempotencyStore({ ttlMs: 500, clock: () => now });
+
+  let release;
+  const inflight = store.execute(
+    "idem-lock",
+    { meta: { b: 2, a: 1 }, amount: 100n },
+    () => new Promise((resolve) => { release = resolve; })
+  );
+
+  await assert.rejects(
+    () => store.execute("idem-lock", { amount: 100n, meta: { a: 1, b: 2 } }, async () => "dup"),
+    (err) => err.statusCode === 425
+  );
+
+  release({ status: "settled" });
+  assert.deepEqual(await inflight, { replayed: false, result: { status: "settled" } });
+
+  const replayed = await store.execute(
+    "idem-lock",
+    { amount: 100n, meta: { a: 1, b: 2 } },
+    async () => ({ status: "should-not-run" })
+  );
+  assert.equal(replayed.replayed, true);
+
+  await assert.rejects(
+    () => store.execute("idem-lock", { amount: 100n, meta: { a: 1, b: 999 } }, async () => ({})),
+    (err) => err.statusCode === 409
+  );
+
+  now = 1600;
+  assert.equal(store.pruneExpired(), 1);
+  const fresh = await store.execute(
+    "idem-lock",
+    { amount: 100n, meta: { a: 1, b: 2 } },
+    async () => ({ status: "re-executed" })
+  );
+  assert.equal(fresh.replayed, false);
+  assert.equal(fresh.result.status, "re-executed");
+});
